@@ -1,0 +1,9 @@
+ideas.db
+engine.log
+.engine.pid
+STOP
+CORPUS.md
+config.json
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Bates LLC. See LICENSE / LICENSE-COMMERCIAL.md.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+
+PIDFILE="$HERE/.engine.pid"
+STOPFILE="$HERE/STOP"
+DB="$HERE/ideas.db"
+LOG="$HERE/engine.log"
+
+running_pid() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid
+  pid="$(cat "$PIDFILE" 2>/dev/null)"
+  [ -n "${pid:-}" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  echo "$pid"
+}
+
+sq() { [ -f "$DB" ] && sqlite3 "$DB" "$1" 2>/dev/null || echo 0; }
+
+case "${1:-}" in
+  start)
+    if pid="$(running_pid)"; then
+      echo "already running (pid $pid) — refusing to start a second engine"
+      exit 1
+    fi
+    rm -f "$PIDFILE" "$STOPFILE"
+    nohup python3 "$HERE/engine.py" >> "$LOG" 2>&1 &
+    echo $! > "$PIDFILE"
+    echo "started (pid $(cat "$PIDFILE"))"
+    ;;
+
+  stop)
+    if ! pid="$(running_pid)"; then
+      echo "not running"
+      rm -f "$PIDFILE"
+      exit 0
+    fi
+    touch "$STOPFILE"
+    echo "stop requested (pid $pid); waiting up to 60s for clean exit..."
+    for _ in $(seq 60); do
+      kill -0 "$pid" 2>/dev/null || { echo "stopped cleanly"; rm -f "$PIDFILE"; exit 0; }
+      sleep 1
+    done
+    echo "still alive after 60s — sending SIGTERM"
+    kill -TERM "$pid" 2>/dev/null
+    sleep 3
+    kill -0 "$pid" 2>/dev/null && echo "WARNING: pid $pid still alive" || echo "stopped via SIGTERM"
+    rm -f "$PIDFILE"
+    ;;
+
+  status)
+    if pid="$(running_pid)"; then
+      echo "state:    RUNNING"
+      echo "pid:      $pid"
+    else
+      echo "state:    NOT RUNNING"
+      echo "pid:      -"
+    fi
+    echo "db:       $DB"
+    echo "total:    $(sq 'select count(*) from ideas;') ideas"
+    echo "last 24h: $(sq "select count(*) from ideas where ts >= strftime('%Y-%m-%dT%H:%M:%S','now','-1 day');") ideas"
+    echo "reported: $(sq "select count(*) from ideas where status='reported';") ideas"
+    [ -f "$STOPFILE" ] && echo "note:     STOP file present"
+    exit 0
+    ;;
+
+  report)
+    if [ ! -f "$DB" ]; then echo "no database yet"; exit 0; fi
+    ids="$(sqlite3 "$DB" "select id from ideas where status!='reported' order by (coalesce(novelty_score,0)+coalesce(feasibility_score,0)) desc, id desc limit 15;")"
+    if [ -z "$ids" ]; then echo "no unreported ideas"; exit 0; fi
+    echo "=== TOP UNREPORTED IDEAS ==="
+    sqlite3 -noheader "$DB" "select '['||id||'] '||title||'  (n='||coalesce(novelty_score,0)||' f='||coalesce(feasibility_score,0)||')'||char(10)||'    '||pitch||char(10) from ideas where id in ($(echo "$ids" | paste -sd, -)) order by (coalesce(novelty_score,0)+coalesce(feasibility_score,0)) desc;"
+    sqlite3 "$DB" "update ideas set status='reported' where id in ($(echo "$ids" | paste -sd, -));"
+    echo "(marked $(echo "$ids" | wc -l | tr -d ' ') ideas as reported)"
+    ;;
+
+  *)
+    echo "usage: ./ideate start|stop|status|report"
+    exit 2
+    ;;
+esac
